@@ -3,7 +3,9 @@ import os
 import random
 import shlex
 import sys
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
+from itertools import count
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
@@ -238,6 +240,33 @@ def validate_model_params(model_name: str, cfg: Config) -> bool:
     return True
 
 
+def save_sample(img: Image.Image, output_dir: Path) -> Path:
+    """Save to the first available sample number, even when other sessions are running."""
+    exif_data = Image.Exif()
+    exif_data[ExifTags.Base.Software] = "AI generated;flux2"
+    exif_data[ExifTags.Base.Make] = "Black Forest Labs"
+
+    for index in count():
+        path = output_dir / f"sample_{index}.png"
+        try:
+            output = path.open("xb")
+        except FileExistsError:
+            continue
+
+        created = None
+        try:
+            with output:
+                created = os.fstat(output.fileno())
+                img.save(output, format="PNG", exif=exif_data, quality=95, subsampling=0)
+        except BaseException:
+            # The partial file may have been removed and its name reused during encoding.
+            with suppress(OSError):
+                if created is not None and os.path.samestat(created, path.lstat()):
+                    path.unlink()
+            raise
+        return path
+
+
 # ---------- Main Loop ----------
 
 
@@ -435,9 +464,8 @@ def main(
                     print(f"  Matched dimensions from image {cfg.match_image_size}: {width}x{height}")
 
             seed = cfg.seed if cfg.seed is not None else random.randrange(2**31)
-            dir = Path("output")
-            dir.mkdir(exist_ok=True)
-            output_name = dir / f"sample_{len(list(dir.glob('*')))}.png"
+            output_dir = Path("output")
+            output_dir.mkdir(exist_ok=True)
 
             with torch.no_grad():
                 ref_tokens, ref_ids = encode_image_refs(ae, img_ctx)
@@ -633,10 +661,7 @@ def main(
             if mod_and_upsampling_model.test_image(img):
                 print("Your output has been flagged. Please choose another prompt / input image combination")
             else:
-                exif_data = Image.Exif()
-                exif_data[ExifTags.Base.Software] = "AI generated;flux2"
-                exif_data[ExifTags.Base.Make] = "Black Forest Labs"
-                img.save(output_name, exif=exif_data, quality=95, subsampling=0)
+                output_name = save_sample(img, output_dir)
                 print(f"Saved {output_name}")
 
         except Exception as e:  # noqa: BLE001
